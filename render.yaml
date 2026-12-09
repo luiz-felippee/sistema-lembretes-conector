@@ -1,0 +1,35 @@
+# Blueprint do Render — Conector do Sistema de Lembretes
+# Como usar: subir este repositório no GitHub e, no painel do Render,
+# "New +" > "Blueprint" e escolher o repositório. O Render cria o serviço
+# a partir deste arquivo. Plano free, sem cartão para começar.
+#
+# ATENÇÃO — limites honestos do free:
+#  - 512 MB de RAM: Chromium + whatsapp-web.js é pesado. 1 cliente ok;
+#    vários clientes ao mesmo tempo podem reiniciar o serviço.
+#  - Dorme após 15 min sem tráfego: ligar o keep-alive (KEEP-ALIVE.md).
+#  - Disco efêmero: se o serviço for recriado, a sessão cai e o QR precisa
+#    ser escaneado de novo. Não há Postgres aqui de propósito: o Postgres
+#    free do Render expira em 30 dias, então os dados ficam em ./data/*.json.
+
+services:
+  - type: web
+    name: conector-sistema-lembretes
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    # O Render injeta PORT automaticamente; o server.js lê process.env.PORT.
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: CHROME_PATH
+        value: /usr/bin/chromium
+      - key: PUPPETEER_SKIP_CHROMIUM_DOWNLOAD
+        value: "1"
+      - key: MAX_CLIENTS
+        value: "3"
+      # CONNECTOR_KEY: gere uma senha longa e guarde só no Render.
+      # No painel: Environment > Add Environment Variable.
+      # NUNCA coloque a chave real neste arquivo nem no GitHub.
+      - key: CONNECTOR_KEY
+        generateValue: true
