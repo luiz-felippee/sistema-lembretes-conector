@@ -4,6 +4,11 @@
  * O que este servidor faz:
  *  - Um cliente do WhatsApp Web por cliente do sistema (sessão separada).
  *  - Gera o QR Code REAL do WhatsApp Web ("Conectar um aparelho") por cliente.
+ *  - Também conecta por CÓDIGO de pareamento (POST /client/:id/codigo):
+ *    para quem só tem o celular e não consegue escanear o QR da própria
+ *    tela — o código é digitado no WhatsApp > Aparelhos conectados >
+ *    Conectar com número de telefone. Sem código falso: se o WhatsApp
+ *    ainda não estiver pronto, responde 409 pedindo nova tentativa.
  *  - Lê conversas (nunca envia nada sozinho; ignora grupos; não relê a mesma
  *    mensagem duas vezes) e guarda as últimas mensagens lidas por cliente.
  *  - Envia mensagem SOMENTE quando chamado com chave de acesso e aprovado=true.
@@ -98,10 +103,14 @@ function saveClientRecord(rec) {
   fs.writeFileSync(clientFile(rec.id), JSON.stringify(rec, null, 2), 'utf8');
 }
 
-function newClientRecord(id, nome) {
+function newClientRecord(id, nome, whatsapp) {
   return {
     id,
     nome: nome || id,
+    // Número do cliente (só dígitos, ex.: "81997053323"). Usado pelo
+    // pareamento por código; se vier sem DDI, o DDI 55 (Brasil) é
+    // acrescentado na hora de pedir o código ao WhatsApp.
+    whatsapp: whatsapp || null,
     criadoEm: new Date().toISOString(),
     // Leitura automática só depois de autorização registrada (LGPD).
     leituraAutorizada: false,
@@ -127,6 +136,43 @@ function listClientRecords() {
 }
 
 // ---------------------------------------------------------------------------
+// Normalização de número de telefone para o WhatsApp.
+// Entrada: "81997053323", "(81) 99705-3323", "5581997053323", "+55 81 99705-3323".
+// Saída: só dígitos com DDI, ex.: "5581997053323". Se vier sem DDI (10 ou
+// 11 dígitos, formato brasileiro), acrescenta o DDI 55. Retorna null se
+// não der para formar um número válido (menos de 10 dígitos).
+// ---------------------------------------------------------------------------
+function normalizePhone(numero) {
+  const digitos = String(numero || '').replace(/\D/g, '');
+  if (!digitos) return null;
+  if (digitos.startsWith('55') && digitos.length >= 12) return digitos;
+  if (digitos.length === 10 || digitos.length === 11) return `55${digitos}`;
+  if (digitos.length >= 12) return digitos;
+  return null;
+}
+
+// Espera o Puppeteer do whatsapp-web.js estar pronto para aceitar o
+// pareamento. O requestPairingCode só funciona depois que o client foi
+// inicializado (pupPage criado); chamar antes dá erro. Aguarda até
+// `timeoutMs` e devolve true/false — nunca inventa código.
+async function waitForClientReady(client, timeoutMs = 60000) {
+  const inicio = Date.now();
+  while (Date.now() - inicio < timeoutMs) {
+    if (client && client.pupPage) return true;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  return Boolean(client && client.pupPage);
+}
+
+// Formata o código de pareamento como "XXXX-XXXX" quando vier com
+// 8 caracteres alfanuméricos sem traço (o WhatsApp mostra assim).
+function formatPairingCode(codigo) {
+  const c = String(codigo || '').trim().toUpperCase();
+  if (/^[A-Z0-9]{8}$/.test(c)) return `${c.slice(0, 4)}-${c.slice(4)}`;
+  return c;
+}
+
+// ---------------------------------------------------------------------------
 // Sessões WhatsApp em memória: { id, client, status, qr, qrEm, numero }
 // status: "desconectado" | "aguardando_qr" | "conectado" | "whatsapp_indisponivel"
 // ---------------------------------------------------------------------------
@@ -143,6 +189,7 @@ function publicStatus(id) {
   return {
     cliente: id,
     nome: rec.nome,
+    whatsapp: rec.whatsapp || null,
     status: s ? s.status : 'desconectado',
     numeroConectado: s && s.numero ? s.numero : null,
     leituraAutorizada: rec.leituraAutorizada,
@@ -311,9 +358,10 @@ app.get('/', (req, res) => {
       'GET /status/:cliente',
       'GET /qr/:cliente',
       'GET /messages/:cliente',
-      'POST /clients {id, nome}',
+      'POST /clients {id, nome, whatsapp}',
       'POST /client/:cliente/autorizar {consentimento:true}',
       'POST /client/:cliente/conectar',
+      'POST /client/:cliente/codigo {numero?} — código de pareamento, sem QR',
       'POST /client/:cliente/desconectar',
       'POST /send {cliente, para, texto, aprovado:true}',
     ],
@@ -327,15 +375,24 @@ app.get('/clients', requireKey, (req, res) => {
 });
 
 // Cadastrar cliente (espaço vazio, sem dados inventados).
+// Aceita whatsapp (ex.: "81997053323" — guardado só com dígitos); o
+// número é usado pelo pareamento por código (POST /client/:id/codigo).
 app.post('/clients', requireKey, (req, res) => {
-  const { id, nome } = req.body || {};
+  const { id, nome, whatsapp } = req.body || {};
   if (!id || typeof id !== 'string') {
     return res.status(400).json({ erro: 'Informe id do cliente (ex.: "cliente-01").' });
   }
   if (loadClientRecord(id)) {
     return res.status(409).json({ erro: 'Cliente já cadastrado.', cliente: publicStatus(id) });
   }
-  const rec = newClientRecord(id.trim(), nome);
+  let whatsappNormalizado = null;
+  if (whatsapp !== undefined && whatsapp !== null && String(whatsapp).trim() !== '') {
+    whatsappNormalizado = normalizePhone(whatsapp);
+    if (!whatsappNormalizado) {
+      return res.status(400).json({ erro: 'Número de WhatsApp inválido. Use DDD + número, ex.: "81997053323".' });
+    }
+  }
+  const rec = newClientRecord(id.trim(), nome, whatsappNormalizado);
   saveClientRecord(rec);
   return res.status(201).json({ ok: true, cliente: publicStatus(id) });
 });
@@ -370,6 +427,80 @@ app.post('/client/:cliente/conectar', requireKey, (req, res) => {
     return res.json({ ok: true, cliente: publicStatus(req.params.cliente), status: s.status });
   } catch (err) {
     return res.status(503).json({ erro: err.message });
+  }
+});
+
+// Código de pareamento do WhatsApp — alternativa ao QR para quem só
+// tem o celular e não consegue escanear o QR da própria tela.
+// Garante a sessão iniciada, espera o WhatsApp ficar pronto e pede o
+// código real com client.requestPairingCode(numero). O código é digitado
+// no celular em WhatsApp > Aparelhos conectados > Conectar um aparelho >
+// "Conectar com número de telefone". Expira em poucos minutos: peça
+// outro se vencer. NUNCA inventa código: se o WhatsApp ainda não estiver
+// pronto, responde 409 pedindo nova tentativa; se a versão instalada do
+// whatsapp-web.js não tiver requestPairingCode, responde 501 claro.
+app.post('/client/:cliente/codigo', requireKey, async (req, res) => {
+  const rec = loadClientRecord(req.params.cliente);
+  if (!rec) return res.status(404).json({ erro: 'Cliente não encontrado. Cadastre em POST /clients primeiro.' });
+  if (!WA_AVAILABLE) {
+    return res.status(503).json({ erro: 'WhatsApp indisponível neste servidor (whatsapp-web.js não carregado).' });
+  }
+  // Número: do corpo da requisição, ou o guardado no cadastro do cliente.
+  const numeroEntrada = (req.body && req.body.numero) || rec.whatsapp;
+  const numero = normalizePhone(numeroEntrada);
+  if (!numero) {
+    return res.status(400).json({
+      erro: 'Informe o número do WhatsApp do cliente (ex.: "81997053323" ou {"numero":"81997053323"}).',
+    });
+  }
+  const s = getSession(req.params.cliente);
+  if (s && s.status === 'conectado') {
+    return res.status(409).json({
+      erro: 'WhatsApp do cliente já está conectado. Para trocar de aparelho, desconecte e conecte de novo.',
+      cliente: publicStatus(req.params.cliente),
+    });
+  }
+  let session;
+  try {
+    session = startWhatsApp(req.params.cliente);
+  } catch (err) {
+    return res.status(503).json({ erro: err.message });
+  }
+  if (!session.client || typeof session.client.requestPairingCode !== 'function') {
+    return res.status(501).json({
+      erro: 'A versão instalada do whatsapp-web.js não tem requestPairingCode. Atualize a dependência (whatsapp-web.js ^1.27.0 ou mais recente) e faça novo deploy.',
+    });
+  }
+  // O pareamento só funciona depois que o client foi inicializado
+  // (Puppeteer/Chromium aberto). Aguardar até ~60 s; sem pressa falsa.
+  const pronto = await waitForClientReady(session.client, 60000);
+  if (!pronto) {
+    return res.status(409).json({
+      erro: 'WhatsApp ainda não está pronto. Aguarde alguns segundos e peça o código de novo.',
+      cliente: publicStatus(req.params.cliente),
+    });
+  }
+  if (session.status === 'conectado') {
+    return res.status(409).json({
+      erro: 'WhatsApp do cliente já está conectado.',
+      cliente: publicStatus(req.params.cliente),
+    });
+  }
+  try {
+    const codigoBruto = await session.client.requestPairingCode(numero);
+    const codigo = formatPairingCode(codigoBruto);
+    if (!codigo) {
+      return res.status(502).json({ erro: 'O WhatsApp não devolveu o código. Tente de novo em alguns segundos.' });
+    }
+    return res.json({
+      ok: true,
+      cliente: req.params.cliente,
+      codigo,
+      numero,
+      instrucao: 'No celular: WhatsApp > Aparelhos conectados > Conectar um aparelho > "Conectar com número de telefone", digite o código. O código expira em poucos minutos — se vencer, peça outro.',
+    });
+  } catch (err) {
+    return res.status(502).json({ erro: `Falha ao pedir o código ao WhatsApp: ${err.message}` });
   }
 });
 
@@ -469,7 +600,7 @@ app.post('/send', requireKey, async (req, res) => {
   }
   const s = getSession(cliente);
   if (!s || s.status !== 'conectado' || !s.client) {
-    return res.status(409).json({ erro: 'WhatsApp do cliente não está conectado. Conecte pelo QR primeiro.' });
+    return res.status(409).json({ erro: 'WhatsApp do cliente não está conectado. Conecte pelo QR (GET /qr/:cliente) ou pelo código de pareamento (POST /client/:cliente/codigo) primeiro.' });
   }
   const numero = String(para).replace(/\D/g, '');
   if (numero.length < 12) {

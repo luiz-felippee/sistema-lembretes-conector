@@ -32,10 +32,11 @@ Públicos (sem chave, sem dados de clientes):
 Com chave (`x-connector-key: <CONNECTOR_KEY>`):
 
 - `GET /clients` — clientes cadastrados (começa vazio).
-- `POST /clients {id, nome}` — cadastra um cliente (espaço vazio).
+- `POST /clients {id, nome, whatsapp}` — cadastra um cliente (espaço vazio). `whatsapp` é opcional, ex.: `"81997053323"` — é guardado só com dígitos (`5581997053323`, com DDI 55) e usado pelo pareamento por código.
 - `GET /status/:cliente` — status da sessão (`desconectado`, `aguardando_qr`, `conectado`).
 - `POST /client/:cliente/conectar` — inicia o WhatsApp Web e gera o QR real.
 - `GET /qr/:cliente` — QR real (`qr` + `qrImagem` em base64) ou status honesto sem QR falso. O QR expira em ~20 s: peça de novo se vencer.
+- `POST /client/:cliente/codigo {numero?}` — **código de pareamento, alternativa ao QR** (para quem só tem o celular e não consegue escanear o QR da própria tela). Usa o número cadastrado no cliente ou o `numero` do corpo. Retorna `{ok:true, codigo:"XXXX-XXXX", instrucao:...}`. Se o WhatsApp ainda não estiver pronto, responde 409 pedindo nova tentativa — nunca inventa código. Se a versão do whatsapp-web.js não tiver `requestPairingCode`, responde 501 claro.
 - `POST /client/:cliente/desconectar` — logout da sessão.
 - `POST /client/:cliente/autorizar {consentimento:true}` — registra a autorização de leitura (LGPD). Sem isso, a leitura fica pausada.
 - `GET /messages/:cliente?limit=50` — últimas mensagens lidas (ignora grupos, não relê a mesma).
@@ -109,11 +110,12 @@ pingando `https://<seu-servico>.onrender.com/health` **a cada 10 minutos**
 Com a URL e a chave em mãos (use `curl` ou o painel do sistema):
 
 ```bash
-# 1. Cadastrar o cliente (espaço vazio — nenhum dado real inventado)
+# 1. Cadastrar o cliente (espaço vazio — nenhum dado real inventado).
+#    Inclua o whatsapp para poder conectar por código depois.
 curl -X POST https://<seu-servico>.onrender.com/clients \
   -H "x-connector-key: <CONNECTOR_KEY>" \
   -H "Content-Type: application/json" \
-  -d '{"id":"cliente-01","nome":"Nome do cliente"}'
+  -d '{"id":"cliente-01","nome":"Nome do cliente","whatsapp":"81997053323"}'
 
 # 2. Registrar a autorização de leitura do cliente (LGPD)
 curl -X POST https://<seu-servico>.onrender.com/client/cliente-01/autorizar \
@@ -121,16 +123,29 @@ curl -X POST https://<seu-servico>.onrender.com/client/cliente-01/autorizar \
   -H "Content-Type: application/json" \
   -d '{"consentimento":true}'
 
-# 3. Iniciar a sessão (gera o QR real)
+# 3. Conectar — escolha UMA das duas formas:
+#
+# 3a. Por QR Code (precisa de outra tela para escanear):
 curl -X POST https://<seu-servico>.onrender.com/client/cliente-01/conectar \
   -H "x-connector-key: <CONNECTOR_KEY>"
-
-# 4. Ver o QR (mostrar o campo qrImagem como <img> no painel)
 curl https://<seu-servico>.onrender.com/qr/cliente-01 \
   -H "x-connector-key: <CONNECTOR_KEY>"
-
-# 5. No celular do cliente: WhatsApp > Aparelhos conectados >
-#    Conectar um aparelho > escanear o QR (expira em ~20 s)
+# No celular do cliente: WhatsApp > Aparelhos conectados >
+# Conectar um aparelho > escanear o QR (expira em ~20 s)
+#
+# 3b. Por CÓDIGO de pareamento (sem escanear nada — para quem só tem
+#     o celular e não consegue escanear o QR da própria tela):
+curl -X POST https://<seu-servico>.onrender.com/client/cliente-01/codigo \
+  -H "x-connector-key: <CONNECTOR_KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+# Responde {"ok":true,"codigo":"XXXX-XXXX", ...}. No celular do cliente:
+# WhatsApp > Aparelhos conectados > Conectar um aparelho >
+# "Conectar com número de telefone" > digitar o código.
+# O código expira em poucos minutos — se vencer, peça outro.
+# Se responder 409 ("WhatsApp ainda não está pronto"), aguarde alguns
+# segundos e peça o código de novo. O número pode ir no corpo também:
+# -d '{"numero":"81997053323"}'
 ```
 
 Depois de conectado, `GET /status/cliente-01` mostra `conectado` e o
@@ -180,6 +195,7 @@ o servidor continua no ar para testar `/health`, `/clients` e `/send`
 2. Serviço criado no Render a partir do Blueprint + URL real do serviço.
 3. `CONNECTOR_KEY` configurada no Render e guardada.
 4. Keep-alive ligado no cron-job.org com a URL real (`/health`, 10 min).
-5. Primeiro cliente cadastrado + autorização + QR escaneado no celular dele.
+5. Primeiro cliente cadastrado + autorização + conexão no celular dele
+   (por QR ou por código de pareamento — ver o passo 5 acima).
 6. Ligar o painel do Sistema de Lembretes nesta URL do conector
    (o painel hoje ainda não aponta para cá — é o próximo passo de integração).
